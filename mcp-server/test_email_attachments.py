@@ -782,3 +782,227 @@ def test_letter_pdf_to_external_still_goes(mailbox):
                                                 **LETTER))
     assert result["status"] == "sent"
     assert sent_attachments() == ["Письмо.pdf"]
+
+
+# ------------------------------------------- 10. FORWARD_ALLOWLIST
+
+def test_office_from_email_attachments_allowed_to_allowlist(monkeypatch):
+    """Офисный файл из email_attachments разрешен, если получатель в FORWARD_ALLOWLIST."""
+    monkeypatch.setenv("FORWARD_ALLOWLIST", "partner@example.ru, trusted@corp.ru")
+    monkeypatch.delenv("INTERNAL_EMAILS", raising=False)
+    monkeypatch.setenv("MAIL_USERNAME", "stavgeo26@mail.ru")
+    
+    docx = [{
+        "filename": "Договор.docx",
+        "mime": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "size_bytes": 100,
+        "is_from_email_attachments": True,
+        "uid": "123",
+        "folder": "INBOX"
+    }]
+    # Должно пройти без ошибки
+    mail_attachments.check_office(docx, ["partner@example.ru"],
+                                 from_email_attachments=True, source_uid="123")
+
+
+def test_office_from_email_attachments_blocked_if_recipient_not_in_allowlist(monkeypatch):
+    """Офисный файл блокирован, если получатель не в FORWARD_ALLOWLIST."""
+    monkeypatch.setenv("FORWARD_ALLOWLIST", "partner@example.ru")
+    monkeypatch.delenv("INTERNAL_EMAILS", raising=False)
+    monkeypatch.setenv("MAIL_USERNAME", "stavgeo26@mail.ru")
+    
+    docx = [{
+        "filename": "Договор.docx",
+        "mime": "application/msword",
+        "size_bytes": 100,
+        "is_from_email_attachments": True
+    }]
+    with pytest.raises(AttachmentError, match="офисные файлы"):
+        mail_attachments.check_office(docx, ["stranger@example.ru"],
+                                     from_email_attachments=True, source_uid="123")
+
+
+def test_office_from_email_attachments_blocked_if_one_recipient_not_in_allowlist(monkeypatch):
+    """Блокировка если хотя бы один получатель вне списка."""
+    monkeypatch.setenv("FORWARD_ALLOWLIST", "partner@example.ru, trusted@corp.ru")
+    monkeypatch.delenv("INTERNAL_EMAILS", raising=False)
+    
+    docx = [{
+        "filename": "Предложение.xlsx",
+        "mime": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        "size_bytes": 100,
+        "is_from_email_attachments": True
+    }]
+    # Один получатель в списке, второй нет
+    with pytest.raises(AttachmentError, match="офисные файлы"):
+        mail_attachments.check_office(docx, ["partner@example.ru", "other@unknown.ru"],
+                                     from_email_attachments=True, source_uid="456")
+
+
+def test_office_base64_blocked_even_to_allowlist_address(monkeypatch):
+    """Base64 офисный файл блокирован всегда, даже на адрес из списка."""
+    monkeypatch.setenv("FORWARD_ALLOWLIST", "partner@example.ru")
+    monkeypatch.delenv("INTERNAL_EMAILS", raising=False)
+    monkeypatch.setenv("MAIL_USERNAME", "stavgeo26@mail.ru")
+    
+    docx = [{
+        "filename": "Тариф.docx",
+        "mime": "application/msword",
+        "size_bytes": 100,
+        "is_from_email_attachments": False  # Или отсутствует этот флаг
+    }]
+    # Блокировка, несмотря на адрес в allowlist
+    with pytest.raises(AttachmentError, match="офисные файлы"):
+        mail_attachments.check_office(docx, ["partner@example.ru"],
+                                     from_email_attachments=False)
+
+
+def test_office_to_internal_address_always_allowed(monkeypatch):
+    """Офисный файл на внутренний адрес разрешён всегда, независимо от FORWARD_ALLOWLIST."""
+    monkeypatch.setenv("FORWARD_ALLOWLIST", "partner@example.ru")
+    monkeypatch.delenv("INTERNAL_EMAILS", raising=False)
+    monkeypatch.setenv("MAIL_USERNAME", "stavgeo26@mail.ru")
+    
+    docx = [{
+        "filename": "Квартальный отчет.pptx",
+        "mime": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        "size_bytes": 100
+    }]
+    # Внутренний адрес — проходит
+    mail_attachments.check_office(docx, ["stavgeo26@mail.ru"])
+
+
+def test_parse_forward_allowlist():
+    """parse_forward_allowlist корректно разбирает переменную окружения."""
+    import os
+    
+    # Пустая переменная
+    os.environ["FORWARD_ALLOWLIST"] = ""
+    assert mail_attachments.parse_forward_allowlist() == set()
+    
+    # Один адрес
+    os.environ["FORWARD_ALLOWLIST"] = "partner@example.ru"
+    assert mail_attachments.parse_forward_allowlist() == {"partner@example.ru"}
+    
+    # Несколько адресов с пробелами
+    os.environ["FORWARD_ALLOWLIST"] = "  partner@example.ru  ,  trusted@corp.ru , "
+    assert mail_attachments.parse_forward_allowlist() == {
+        "partner@example.ru", "trusted@corp.ru"
+    }
+    
+    # Нормализация регистра
+    os.environ["FORWARD_ALLOWLIST"] = "Partner@Example.RU"
+    assert mail_attachments.parse_forward_allowlist() == {"partner@example.ru"}
+    
+    os.environ.pop("FORWARD_ALLOWLIST", None)
+
+
+
+
+
+# ----------------------------------------- forward_clean и email_attachments тесты
+
+def test_forward_clean_missing_uid_no_smtp(mailbox):
+    """Несуществующий UID — ошибка, SMTP не вызывается."""
+    handlers, _ = mailbox
+    result = json.loads(handlers["send_new_email"](
+        to="client@example.ru", subject="x", body="x",
+        email_attachments=spec(("999999", "INBOX", ""))))
+    assert result["sent"] is False
+    assert FakeSMTP.sent == []
+
+
+def test_email_attachments_office_blocked_external(mailbox, monkeypatch):
+    """email_attachments: офисный файл на внешний адрес вне FORWARD_ALLOWLIST — блокировка."""
+    handlers, _ = mailbox
+    monkeypatch.setenv("FORWARD_ALLOWLIST", "")
+    monkeypatch.delenv("INTERNAL_EMAILS", raising=False)
+    result = json.loads(handlers["send_new_email"](
+        to="external@example.ru", subject="x", body="x",
+        email_attachments=spec(("178070", "INBOX", ""))))
+    assert result["sent"] is False
+    assert "Договор" in result["error"]
+    assert FakeSMTP.sent == []
+
+
+def test_email_attachments_office_allowed_allowlist(mailbox, monkeypatch):
+    """email_attachments: офисный файл на адрес в FORWARD_ALLOWLIST — разрешено."""
+    handlers, _ = mailbox
+    monkeypatch.setenv("FORWARD_ALLOWLIST", "contractor@example.ru")
+    monkeypatch.delenv("INTERNAL_EMAILS", raising=False)
+    result = json.loads(handlers["send_new_email"](
+        to="contractor@example.ru", subject="x", body="x",
+        email_attachments=spec(("178070", "INBOX", ""))))
+    assert "status" in result or result.get("sent") is True
+
+
+def test_email_attachments_office_blocked_one_external(mailbox, monkeypatch):
+    """email_attachments: офисный файл заблокирован если один из получателей вне allowlist."""
+    handlers, _ = mailbox
+    monkeypatch.setenv("FORWARD_ALLOWLIST", "partner@example.ru")
+    monkeypatch.delenv("INTERNAL_EMAILS", raising=False)
+    result = json.loads(handlers["send_new_email"](
+        to="partner@example.ru,other@unknown.ru", subject="x", body="x",
+        email_attachments=spec(("178070", "INBOX", ""))))
+    assert result["sent"] is False
+    assert FakeSMTP.sent == []
+
+
+def test_mixed_attachments_base64_office_blocked(mailbox, monkeypatch):
+    """Смешанные вложения: base64 офисный файл блокируется, даже если email_attachments разрешен."""
+    handlers, _ = mailbox
+    monkeypatch.setenv("FORWARD_ALLOWLIST", "contractor@example.ru")
+    monkeypatch.delenv("INTERNAL_EMAILS", raising=False)
+    
+    # base64 DOCX + email_attachments DOCX на адрес в allowlist
+    b64 = [{"filename": "contract.docx", "mime_type": "application/msword",
+            "content_base64": base64.b64encode(b"PK\x03\x04docx").decode()}]
+    result = json.loads(handlers["send_new_email"](
+        to="contractor@example.ru", subject="x", body="x",
+        attachments=json.dumps(b64, ensure_ascii=False),
+        email_attachments=spec(("178070", "INBOX", ""))))
+    # Должна быть ошибка: base64 офисный файл всегда блокируется
+    assert result["sent"] is False
+    assert "contract.docx" in result["error"] or "офисные" in result["error"]
+    assert FakeSMTP.sent == []
+
+
+def test_forward_clean_preserves_attachment_bytes(mailbox):
+    """forward_clean: sha256 вложения совпадает (файл передается байт в байт)."""
+    handlers, imap = mailbox
+    # Отправлю письмо с email_attachments
+    result = json.loads(handlers["send_new_email"](
+        to="client@example.ru", subject="Счёт", body="Счёт отправляю",
+        email_attachments=spec(("179012", BUH, INVOICE))))
+    
+    assert result.get("status") == "sent" or result.get("sent") is True
+    
+    # Проверю что вложение в отправленном письме совпадает байт в байт
+    sent_msg = email.message_from_string(FakeSMTP.sent[-1][2])
+    for part, filename in mail_read.attachment_parts(sent_msg):
+        if filename == INVOICE:
+            sent_content = part.get_payload(decode=True)
+            original_content = b"%PDF-1.4 invoice"
+            # SHA256 должен совпадать
+            import hashlib
+            assert hashlib.sha256(sent_content).hexdigest() == hashlib.sha256(original_content).hexdigest()
+            break
+
+
+def test_forward_clean_inline_images_filtered(mailbox):
+    """forward_clean: inline-картинки с Content-ID не прикладываются при пустом filenames."""
+    handlers, imap = mailbox
+    # BUH письмо содержит inline-картинки подписи (см. SIGNATURE_IMAGES)
+    result = json.loads(handlers["send_new_email"](
+        to="client@example.ru", subject="Счёт", body="Счёт",
+        email_attachments=spec(("179012", BUH, ""))))  # пусто = все вложения кроме картинок
+    
+    assert result.get("status") == "sent" or result.get("sent") is True
+    
+    sent_msg = email.message_from_string(FakeSMTP.sent[-1][2])
+    attachments = [name for part, name in mail_read.attachment_parts(sent_msg)]
+    
+    # PDF счёт должен быть, картинки подписи не должны быть
+    assert INVOICE in attachments
+    assert "image001.png" not in attachments
+    assert "mailrusigimg" not in " ".join(attachments)
