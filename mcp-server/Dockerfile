@@ -19,6 +19,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     tesseract-ocr-rus \
     jbig2dec \
     poppler-utils \
+    catdoc \
+    antiword \
     && rm -rf /var/lib/apt/lists/*
 
 COPY requirements.txt .

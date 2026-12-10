@@ -23,7 +23,7 @@ __all__ = ["decode_mime_header", "html_to_text", "split_quotes", "truncate",
            "extract_body", "attachment_parts", "list_attachments",
            "parse_flags_list", "part_filename",
            "build_message_dict", "find_attachment", "extract_pdf_text",
-           "extract_docx_text", "extract_attachment_text", "ocr_pdf",
+           "extract_docx_text", "extract_doc_text", "extract_attachment_text", "ocr_pdf",
            "ocr_available", "pdf_page_images", "render_pdf_pages",
            "is_blank_image"]
 
@@ -329,7 +329,7 @@ def find_attachment(msg: email.message.Message, name: str = "") -> dict | None:
     """Ищет вложение по имени (без учёта регистра, допускает подстроку).
 
     Без имени возвращает первое вложение, из которого умеем доставать текст
-    (PDF или DOCX), иначе просто первое.
+    (PDF, DOCX или DOC), иначе просто первое.
     """
     candidates = []
     for part, filename in attachment_parts(msg):
@@ -353,7 +353,7 @@ def find_attachment(msg: email.message.Message, name: str = "") -> dict | None:
         return None
 
     for item in candidates:
-        if item["filename"].lower().endswith((".pdf", ".docx")):
+        if item["filename"].lower().endswith((".pdf", ".docx", ".doc")):
             return item
     return candidates[0]
 
@@ -670,10 +670,71 @@ def extract_docx_text(data: bytes, max_chars: int = 5000) -> dict:
     return {"ok": True, "text": text, "truncated": truncated}
 
 
+def extract_doc_text(data: bytes, max_chars: int = 5000) -> dict:
+    """Текст из старого Word .doc (Word 97-2003, OLE2) через catdoc или antiword.
+    
+    Проверяет OLE2 сигнатуру и вызывает catdoc с UTF-8 выводом. Если catdoc
+    недоступен, пробует antiword как fallback. Обрабатывает cp1251 для русских
+    документов.
+    """
+    import os
+    import subprocess
+    import tempfile
+    
+    # Проверка OLE2 сигнатуры
+    OLE2_SIGNATURE = b"\xd0\xcf\x11\xe0"
+    if not data or not data.startswith(OLE2_SIGNATURE):
+        return {"ok": False, "reason": "не является старым документом Word (нет OLE2 сигнатуры)"}
+    
+    # Пробуем catdoc, затем antiword
+    tools = [
+        (["catdoc", "-d", "utf-8"], "utf-8"),
+        (["antiword"], "utf-8"),
+    ]
+    
+    for cmd, encoding in tools:
+        try:
+            with tempfile.NamedTemporaryFile(suffix=".doc", delete=False) as tmp:
+                tmp.write(data)
+                tmp_path = tmp.name
+            
+            try:
+                result = subprocess.run(
+                    cmd + [tmp_path],
+                    capture_output=True,
+                    timeout=30,
+                    check=False
+                )
+                
+                if result.returncode == 0 and result.stdout:
+                    # Пробуем UTF-8, затем cp1251 для русских документов
+                    for dec_encoding in [encoding, "cp1251", "utf-8"]:
+                        try:
+                            text = result.stdout.decode(dec_encoding, errors="replace").strip()
+                            if text:
+                                text, truncated = truncate(text, max_chars)
+                                return {"ok": True, "text": text, "truncated": truncated}
+                        except (UnicodeDecodeError, LookupError):
+                            continue
+            finally:
+                try:
+                    os.unlink(tmp_path)
+                except Exception:
+                    pass
+                    
+        except (FileNotFoundError, subprocess.TimeoutExpired):
+            continue
+        except Exception as exc:
+            log.debug(f"extract_doc_text: {cmd[0]} failed: {exc}")
+            continue
+    
+    return {"ok": False, "reason": "catdoc и antiword недоступны или не смогли извлечь текст"}
+
+
 def extract_attachment_text(filename: str, content_type: str, data: bytes,
                             max_chars: int = 5000, ocr: str = "auto",
                             ocr_max_pages: int = OCR_MAX_PAGES) -> dict:
-    """Текст из вложения по типу файла. Поддержаны PDF и DOCX."""
+    """Текст из вложения по типу файла. Поддержаны PDF, DOCX, DOC и текстовые файлы."""
     name = (filename or "").lower()
     ctype = (content_type or "").lower()
     if name.endswith(".pdf") or "pdf" in ctype:
@@ -681,6 +742,8 @@ def extract_attachment_text(filename: str, content_type: str, data: bytes,
                                 ocr_max_pages=ocr_max_pages)
     if name.endswith(".docx") or "wordprocessingml" in ctype:
         return extract_docx_text(data, max_chars)
+    if name.endswith(".doc") or ctype in ("application/msword", "application/vnd.ms-word"):
+        return extract_doc_text(data, max_chars)
     if name.endswith(".txt") or ctype.startswith("text/"):
         try:
             text = data.decode("utf-8")
@@ -690,4 +753,4 @@ def extract_attachment_text(filename: str, content_type: str, data: bytes,
         return {"ok": True, "text": text, "truncated": truncated}
     return {"ok": False,
             "reason": f"формат не поддержан: {filename or content_type}. "
-                      "Умею PDF, DOCX и текстовые файлы"}
+                      "Умею PDF, DOCX, DOC и текстовые файлы"}

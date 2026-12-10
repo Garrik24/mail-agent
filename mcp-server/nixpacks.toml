@@ -19,7 +19,10 @@ aptPkgs = [
   "tesseract-ocr-rus",
   "jbig2dec",
   # Рендер страниц PDF для OCR (pdftoppm из pdf2image)
-  "poppler-utils"
+  "poppler-utils",
+  # Извлечение текста из старых Word .doc файлов (Word 97-2003)
+  "catdoc",
+  "antiword"
 ]
 # Если какой-то пакет не найдётся — это различие версий Debian/Ubuntu:
 #   libgdk-pixbuf-2.0-0  <->  libgdk-pixbuf2.0-0
