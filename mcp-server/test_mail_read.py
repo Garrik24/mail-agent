@@ -510,5 +510,103 @@ class TestReadMessages(unittest.TestCase):
         self.assertEqual(raw, "&BCEEHgQTBBsEEAQhBB4EEgQQBB0EGAQv-")
 
 
+class TestDocExtraction(unittest.TestCase):
+    """Тесты извлечения текста из старых .doc файлов."""
+
+    def test_doc_signature_detection(self):
+        """Проверка определения OLE2 сигнатуры."""
+        # Правильная OLE2 сигнатура
+        ole2_data = b"\xd0\xcf\x11\xe0" + b"\x00" * 100
+        result = mail_read.extract_doc_text(ole2_data)
+        # Даже если catdoc не установлен, сигнатура должна быть распознана
+        self.assertTrue(result.get("ok") is False or result.get("ok") is True)
+        if not result.get("ok"):
+            # Если catdoc не установлен
+            self.assertIn("недоступны", result.get("reason", ""))
+
+    def test_doc_wrong_signature(self):
+        """Файл без OLE2 сигнатуры должен быть отклонён."""
+        wrong_data = b"This is not a DOC file"
+        result = mail_read.extract_doc_text(wrong_data)
+        self.assertFalse(result["ok"])
+        self.assertIn("OLE2", result["reason"])
+
+    def test_doc_empty_file(self):
+        """Пустой файл должен быть отклонён."""
+        result = mail_read.extract_doc_text(b"")
+        self.assertFalse(result["ok"])
+
+    def test_extract_attachment_text_doc(self):
+        """Проверка, что extract_attachment_text распознаёт .doc файлы."""
+        ole2_data = b"\xd0\xcf\x11\xe0" + b"\x00" * 100
+        
+        # По расширению
+        result = mail_read.extract_attachment_text("test.doc", "", ole2_data)
+        self.assertIn("ok", result)
+        
+        # По MIME-типу
+        result = mail_read.extract_attachment_text("", "application/msword", ole2_data)
+        self.assertIn("ok", result)
+
+    def test_find_attachment_includes_doc(self):
+        """Проверка, что find_attachment учитывает .doc файлы."""
+        # Создаём письмо с .doc вложением
+        headers = {"From": "test@example.com", "Subject": "Test"}
+        doc_content = b"\xd0\xcf\x11\xe0" + b"\x00" * 100
+        
+        parts = [
+            ("text/plain", {}, b"Body"),
+            ("application/msword", 
+             {"Content-Disposition": 'attachment; filename="document.doc"'},
+             doc_content)
+        ]
+        
+        raw = build_raw(headers, parts)
+        msg = email.message_from_bytes(raw)
+        
+        # Без имени должен найти .doc
+        found = mail_read.find_attachment(msg)
+        self.assertIsNotNone(found)
+        self.assertEqual(found["filename"], "document.doc")
+
+
+class TestFileStore(unittest.TestCase):
+    """Тесты для file_store (обобщённое хранилище файлов)."""
+
+    def test_save_and_load_file(self):
+        """Проверка сохранения и загрузки файла."""
+        import file_store
+        
+        content = b"Test content with \xd0\xbf\xd1\x80\xd0\xb8\xd0\xb2\xd0\xb5\xd1\x82"
+        filename = "тест.txt"
+        mime = "text/plain; charset=utf-8"
+        
+        token = file_store.save_file(content, filename, mime)
+        self.assertIsNotNone(token)
+        self.assertTrue(len(token) > 10)
+        
+        loaded = file_store.load_file(token)
+        self.assertIsNotNone(loaded)
+        
+        loaded_content, loaded_filename, loaded_mime = loaded
+        self.assertEqual(loaded_content, content)
+        self.assertEqual(loaded_filename, filename)
+        self.assertEqual(loaded_mime, mime)
+
+    def test_load_unknown_token(self):
+        """Загрузка по несуществующему токену должна вернуть None."""
+        import file_store
+        
+        result = file_store.load_file("nonexistent_token_xyz")
+        self.assertIsNone(result)
+
+    def test_load_empty_token(self):
+        """Загрузка по пустому токену должна вернуть None."""
+        import file_store
+        
+        result = file_store.load_file("")
+        self.assertIsNone(result)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

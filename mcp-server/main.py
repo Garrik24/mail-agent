@@ -99,6 +99,69 @@ async def preview_response(scope, receive, send):
     await send({"type": "http.response.body", "body": pdf})
 
 
+async def file_response(scope, receive, send):
+    """Отдаёт скачанное вложение (attachment) по токену.
+
+    Путь: /files/<token>/<filename> — токен выдаётся инструментом download_attachment.
+    Content-Disposition: attachment (RFC 5987 для кириллицы).
+    """
+    import file_store
+    from urllib.parse import quote, unquote
+
+    path = scope.get("path", "")
+    if not path.startswith("/files/"):
+        await send({
+            "type": "http.response.start",
+            "status": 404,
+            "headers": [[b"content-type", b"text/plain; charset=utf-8"]],
+        })
+        await send({
+            "type": "http.response.body",
+            "body": b"Not found",
+        })
+        return
+
+    parts = path[len("/files/"):].split("/", 1)
+    if len(parts) < 1:
+        await send({
+            "type": "http.response.start",
+            "status": 404,
+            "headers": [[b"content-type", b"text/plain; charset=utf-8"]],
+        })
+        await send({
+            "type": "http.response.body",
+            "body": b"Not found",
+        })
+        return
+
+    token = parts[0]
+    item = file_store.load_file(token)
+    if not item:
+        await send({
+            "type": "http.response.start",
+            "status": 404,
+            "headers": [[b"content-type", b"text/plain; charset=utf-8"]],
+        })
+        await send({
+            "type": "http.response.body",
+            "body": "Файл не найден или устарел (ссылка живёт ~1 час).".encode("utf-8"),
+        })
+        return
+
+    content, filename, mime = item
+    disposition = f"attachment; filename*=UTF-8''{quote(filename)}".encode("ascii")
+    await send({
+        "type": "http.response.start",
+        "status": 200,
+        "headers": [
+            [b"content-type", mime.encode("ascii")],
+            [b"content-disposition", disposition],
+            [b"cache-control", b"no-store"],
+        ],
+    })
+    await send({"type": "http.response.body", "body": content})
+
+
 # Получаем MCP ASGI app
 mcp_asgi = mcp.streamable_http_app()
 
@@ -125,6 +188,8 @@ async def app(scope, receive, send):
         await health_response(scope, receive, send)
     elif scope["type"] == "http" and scope.get("path", "").startswith("/preview/"):
         await preview_response(scope, receive, send)
+    elif scope["type"] == "http" and scope.get("path", "").startswith("/files/"):
+        await file_response(scope, receive, send)
     else:
         await mcp_asgi(scope, receive, send)
 

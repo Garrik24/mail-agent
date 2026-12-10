@@ -8,17 +8,25 @@
 (mail_tools_patch, imap_utf7) — тот патч не изменяется.
 """
 
+import base64
+import datetime
 import email
+import hashlib
 import logging
+import os
 
 try:  # плоский импорт (так стартует сервис: python main.py из mcp-server/)
+    import file_store
     import mail_errors
     import mail_read
+    import mail_attachments
     from imap_utf7 import quote_folder, resolve_folder
     from mail_tools_patch import _imap_connection, validate_uids
 except ImportError:  # пакетный импорт
+    from . import file_store
     from . import mail_errors
     from . import mail_read
+    from . import mail_attachments
     from .imap_utf7 import quote_folder, resolve_folder
     from .mail_tools_patch import _imap_connection, validate_uids
 
@@ -29,9 +37,22 @@ MAX_BATCH = 30
 EMPTY_BODY_THRESHOLD = 100
 # Сколько страниц скана распознавать в пакетном режиме
 BATCH_OCR_MAX_PAGES = 2
+# Максимальный размер вложения для скачивания (~25 МБ)
+MAX_DOWNLOAD_SIZE = 25 * 1024 * 1024
 
 UID_HINT = ("проверь, что UID получен из search_mail и указана верная папка "
             "(список папок — list_folders)")
+
+
+def _public_base_url() -> str:
+    """Публичный базовый URL сервиса для ссылок на файлы."""
+    base = os.environ.get("PUBLIC_BASE_URL", "").strip().rstrip("/")
+    if base:
+        return base
+    domain = os.environ.get("RAILWAY_PUBLIC_DOMAIN", "").strip()
+    if domain:
+        return f"https://{domain}"
+    return "https://mail-mcp-server-production.up.railway.app"
 
 
 def _select(imap, folder: str) -> str:
@@ -101,7 +122,7 @@ def _summarize(msg, uid: str, flags: list[str], max_chars_each: int,
     text = own
     if include_attachment_text and len(own.strip()) < EMPTY_BODY_THRESHOLD:
         found = mail_read.find_attachment(msg)
-        if found and found["filename"].lower().endswith((".pdf", ".docx")):
+        if found and found["filename"].lower().endswith((".pdf", ".docx", ".doc")):
             # В пачке распознаём не больше двух страниц на письмо: иначе
             # разбор 30 сканов растянется на минуты.
             extracted = mail_read.extract_attachment_text(
@@ -165,6 +186,76 @@ def _read_messages_impl(email_uids, folder: str = "INBOX",
     return result
 
 
+def _download_attachment_impl(email_uid: str, folder: str = "INBOX",
+                              attachment_name: str = "",
+                              return_base64: bool = False,
+                              offset: int = 0, limit: int = 0) -> dict:
+    """Скачивает вложение и возвращает URL или base64 chunk."""
+    valid, invalid = validate_uids([email_uid])
+    if invalid:
+        return {"ok": False,
+                "reason": f"UID должен состоять только из цифр: {invalid[0]!r}; "
+                          f"{UID_HINT}"}
+
+    with _imap_connection() as imap:
+        _select(imap, folder)
+        try:
+            msg, _ = _fetch_message(imap, valid[0], folder)
+        except ValueError as exc:
+            return {"ok": False, "reason": mail_errors.describe(exc)}
+
+    try:
+        items = mail_attachments.extract_attachments(msg, attachment_name)
+    except mail_attachments.AttachmentError as exc:
+        return {"ok": False, "reason": str(exc)}
+
+    if not items:
+        return {"ok": False, "reason": "Вложение не найдено"}
+
+    item = items[0]
+    content = item["content"]
+    filename = item["filename"]
+    mime = item["mime"]
+    size = len(content)
+
+    if size > MAX_DOWNLOAD_SIZE:
+        return {"ok": False,
+                "reason": f"Размер вложения {size / 1048576:.1f} МБ превышает лимит {MAX_DOWNLOAD_SIZE / 1048576:.0f} МБ"}
+
+    # Base64 chunk режим
+    if return_base64:
+        end = offset + limit if limit > 0 else len(content)
+        chunk = content[offset:end]
+        return {
+            "ok": True,
+            "filename": filename,
+            "mime": mime,
+            "size_bytes": size,
+            "chunk": base64.b64encode(chunk).decode("ascii"),
+            "chunk_offset": offset,
+            "chunk_size": len(chunk),
+            "has_more": end < len(content)
+        }
+
+    # URL режим: сохраняем в file_store
+    sha256 = hashlib.sha256(content).hexdigest()
+    token = file_store.save_file(content, filename, mime)
+    from urllib.parse import quote
+    url = f"{_public_base_url()}/files/{token}/{quote(filename)}"
+    expires_at = (datetime.datetime.now(datetime.timezone.utc) + 
+                  datetime.timedelta(seconds=file_store.TTL_SECONDS)).isoformat()
+
+    return {
+        "ok": True,
+        "url": url,
+        "filename": filename,
+        "size_bytes": size,
+        "sha256": sha256,
+        "mime": mime,
+        "expires_at": expires_at
+    }
+
+
 def register_tools(mcp):
     """Регистрирует инструменты чтения на экземпляре FastMCP."""
 
@@ -173,18 +264,18 @@ def register_tools(mcp):
                             attachment_name: str = "",
                             max_chars: int = 5000,
                             ocr: str = "auto") -> dict:
-        """Извлечь текст из вложения письма (PDF, DOCX, текстовые файлы).
+        """Извлечь текст из вложения письма (PDF, DOCX, DOC, текстовые файлы).
 
         Нужен, когда тело письма пустое, а всё содержание — во вложении:
         так приходят ответы ресурсоснабжающих организаций и ведомств.
         Если в PDF нет текстового слоя (скан), текст распознаётся через OCR
         (русский + английский, до 5 страниц); поле source покажет text-layer
-        или ocr.
+        или ocr. Старые Word-документы (.doc) обрабатываются через catdoc.
 
         Args:
             email_uid: UID письма (из search_mail), только цифры
             folder: Папка, обычное имя, можно кириллицей
-            attachment_name: Имя вложения; пусто — первый PDF или DOCX
+            attachment_name: Имя вложения; пусто — первый PDF, DOCX или DOC
             max_chars: Максимум символов текста
             ocr: "auto" — распознавать скан, если текстового слоя нет;
                  "off" — только текстовый слой
@@ -205,7 +296,7 @@ def register_tools(mcp):
 
         По письму возвращается UID, дата, отправитель, тема, флаги, имена
         вложений и начало содержания. Содержание берётся из тела письма, а
-        если тело пустое или очень короткое — из первого PDF или DOCX во
+        если тело пустое или очень короткое — из первого PDF, DOCX или DOC во
         вложении; поле source показывает, откуда взят текст ("body" или
         "attachment:имя.pdf").
 
@@ -227,5 +318,40 @@ def register_tools(mcp):
             log.error(f"read_messages: {exc}")
             return {"error": mail_errors.describe(exc)}
 
+    @mcp.tool()
+    def download_attachment(email_uid: str, folder: str = "INBOX",
+                           attachment_name: str = "",
+                           return_base64: bool = False,
+                           offset: int = 0, limit: int = 0) -> dict:
+        """Скачать вложение письма и получить URL для загрузки или base64.
+
+        Извлекает вложение из письма (письмо остаётся непрочитанным) и
+        сохраняет в краткосрочное хранилище. Возвращает публичный URL,
+        по которому можно скачать файл (действует ~1 час).
+
+        Опционально можно получить содержимое в виде base64 (для клиентов,
+        которые не могут загружать по URL) — с поддержкой чанков для
+        больших файлов.
+
+        Args:
+            email_uid: UID письма (из search_mail), только цифры
+            folder: Папка, обычное имя, можно кириллицей
+            attachment_name: Имя вложения; пусто — первое вложение
+            return_base64: Вернуть содержимое в base64 вместо URL
+            offset: Смещение для чанка (байты), только с return_base64
+            limit: Размер чанка (байты), 0 — до конца, только с return_base64
+
+        Returns:
+            URL режим: {ok, url, filename, size_bytes, sha256, mime, expires_at}
+            Base64 режим: {ok, filename, mime, size_bytes, chunk, chunk_offset,
+                          chunk_size, has_more}
+        """
+        try:
+            return _download_attachment_impl(email_uid, folder, attachment_name,
+                                           return_base64, offset, limit)
+        except Exception as exc:
+            log.error(f"download_attachment: {exc}")
+            return {"ok": False, "reason": mail_errors.describe(exc)}
+
     log.info("Зарегистрированы инструменты чтения: get_attachment_text, "
-             "read_messages")
+             "read_messages, download_attachment")
